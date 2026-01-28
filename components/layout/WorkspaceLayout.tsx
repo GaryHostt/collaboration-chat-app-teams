@@ -43,6 +43,15 @@ export default function WorkspaceLayout() {
   const [creatingChannel, setCreatingChannel] = useState(false)
   const [showMembersModal, setShowMembersModal] = useState(false)
   const [selectedChannelForMembers, setSelectedChannelForMembers] = useState<string | null>(null)
+  const [channelMembers, setChannelMembers] = useState<any[]>([])
+  const [workspaceMembers, setWorkspaceMembers] = useState<any[]>([])
+  const [loadingMembers, setLoadingMembers] = useState(false)
+  const [showWorkspaceSettings, setShowWorkspaceSettings] = useState(false)
+  const [workspaceSettings, setWorkspaceSettings] = useState({ name: '', iconUrl: '', sidebarColor: '#4F46E5' })
+  const [savingWorkspace, setSavingWorkspace] = useState(false)
+  const [activeSettingsTab, setActiveSettingsTab] = useState<'members' | 'settings'>('members')
+  const [renamingChannelId, setRenamingChannelId] = useState<string | null>(null)
+  const [renameChannelName, setRenameChannelName] = useState('')
   const messagesEndRef = useRef<HTMLDivElement>(null)
   const typingTimeoutRef = useRef<NodeJS.Timeout>()
 
@@ -85,6 +94,7 @@ export default function WorkspaceLayout() {
               name: w.name,
               slug: w.slug,
               iconUrl: w.iconUrl,
+              sidebarColor: w.sidebarColor || '#4F46E5',
               role: w.members[0]?.role || 'MEMBER',
             }))
           )
@@ -128,6 +138,45 @@ export default function WorkspaceLayout() {
       })
   }, [activeChannelId, setMessages])
 
+  // Load members when members modal opens
+  useEffect(() => {
+    if (!showMembersModal || !selectedChannelForMembers || !activeWorkspaceId) return
+
+    setLoadingMembers(true)
+    
+    Promise.all([
+      fetch(`/api/channels/${selectedChannelForMembers}/members`).then(r => r.json()),
+      fetch(`/api/workspaces/${activeWorkspaceId}/channels`).then(r => r.json())
+        .then(data => {
+          // Get all workspace members
+          return fetch(`/api/workspaces/${activeWorkspaceId}`).then(r => r.json())
+        })
+    ])
+      .then(([channelData, workspaceData]) => {
+        setChannelMembers(channelData.members || [])
+        setWorkspaceMembers(workspaceData.workspace?.members?.map((m: any) => m.user) || [])
+      })
+      .finally(() => setLoadingMembers(false))
+  }, [showMembersModal, selectedChannelForMembers, activeWorkspaceId])
+
+  // Load workspace settings when modal opens
+  useEffect(() => {
+    if (!showWorkspaceSettings || !activeWorkspaceId) return
+
+    fetch(`/api/workspaces/${activeWorkspaceId}`)
+      .then(r => r.json())
+      .then(data => {
+        if (data.workspace) {
+          setWorkspaceSettings({
+            name: data.workspace.name || '',
+            iconUrl: data.workspace.iconUrl || '',
+            sidebarColor: data.workspace.sidebarColor || '#4F46E5'
+          })
+          setWorkspaceMembers(data.workspace.members?.map((m: any) => ({ ...m.user, role: m.role })) || [])
+        }
+      })
+  }, [showWorkspaceSettings, activeWorkspaceId])
+
   // Auto-scroll to bottom
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
@@ -162,6 +211,18 @@ export default function WorkspaceLayout() {
         }
       }
     )
+  }
+
+  const handleDeleteMessage = (messageId: string) => {
+    if (!socket) return
+    
+    // Optimistically delete the message locally
+    if (activeChannelId) {
+      deleteMessage(activeChannelId, messageId)
+    }
+    
+    // Emit to server (will broadcast to all users)
+    socket.emit('message:delete', messageId)
   }
 
   const handleTyping = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -252,23 +313,183 @@ export default function WorkspaceLayout() {
     }
   }
 
-  const canCreateChannels = activeWorkspace?.role === 'OWNER' || activeWorkspace?.role === 'ADMIN'
+  const handleAddMember = async (userId: string) => {
+    if (!selectedChannelForMembers) return
+
+    try {
+      const res = await fetch(`/api/channels/${selectedChannelForMembers}/members`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userId, action: 'add' }),
+      })
+
+      if (res.ok) {
+        // Refresh members list
+        const data = await fetch(`/api/channels/${selectedChannelForMembers}/members`).then(r => r.json())
+        setChannelMembers(data.members || [])
+      } else {
+        const error = await res.json()
+        alert(error.error || 'Failed to add member')
+      }
+    } catch (error) {
+      console.error('Error adding member:', error)
+      alert('Failed to add member')
+    }
+  }
+
+  const handleRemoveMember = async (userId: string) => {
+    if (!selectedChannelForMembers) return
+
+    try {
+      const res = await fetch(`/api/channels/${selectedChannelForMembers}/members`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userId, action: 'remove' }),
+      })
+
+      if (res.ok) {
+        // Refresh members list
+        const data = await fetch(`/api/channels/${selectedChannelForMembers}/members`).then(r => r.json())
+        setChannelMembers(data.members || [])
+      } else {
+        const error = await res.json()
+        alert(error.error || 'Failed to remove member')
+      }
+    } catch (error) {
+      console.error('Error removing member:', error)
+      alert('Failed to remove member')
+    }
+  }
+
+  const handleUpdateWorkspace = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!activeWorkspaceId || savingWorkspace) return
+
+    setSavingWorkspace(true)
+    try {
+      const res = await fetch(`/api/workspaces/${activeWorkspaceId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: workspaceSettings.name.trim() || undefined,
+          iconUrl: workspaceSettings.iconUrl.trim() || undefined,
+          sidebarColor: workspaceSettings.sidebarColor || undefined,
+        }),
+      })
+
+      if (res.ok) {
+        const data = await res.json()
+        // Update the workspace in state
+        setWorkspaces(workspaces.map(w => 
+          w.id === activeWorkspaceId 
+            ? { ...w, name: data.workspace.name, iconUrl: data.workspace.iconUrl, sidebarColor: data.workspace.sidebarColor }
+            : w
+        ))
+        alert('Workspace updated successfully!')
+      } else {
+        const error = await res.json()
+        alert(error.error || 'Failed to update workspace')
+      }
+    } catch (error) {
+      console.error('Error updating workspace:', error)
+      alert('Failed to update workspace')
+    } finally {
+      setSavingWorkspace(false)
+    }
+  }
+
+  const handleUpdateMemberRole = async (memberId: string, newRole: string) => {
+    if (!activeWorkspaceId) return
+
+    try {
+      const res = await fetch(`/api/workspaces/${activeWorkspaceId}/members/${memberId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ role: newRole }),
+      })
+
+      if (res.ok) {
+        const data = await res.json()
+        // Update the member in state
+        setWorkspaceMembers(workspaceMembers.map(m => 
+          m.id === memberId 
+            ? { ...m, role: newRole }
+            : m
+        ))
+        alert('Member role updated successfully!')
+      } else {
+        const error = await res.json()
+        alert(error.error || 'Failed to update member role')
+      }
+    } catch (error) {
+      console.error('Error updating member role:', error)
+      alert('Failed to update member role')
+    }
+  }
+
+  const handleRenameChannel = async (channelId: string) => {
+    if (!renameChannelName.trim()) {
+      alert('Channel name cannot be empty')
+      return
+    }
+
+    try {
+      const res = await fetch(`/api/channels/${channelId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: renameChannelName.trim() }),
+      })
+
+      if (res.ok) {
+        const data = await res.json()
+        // Update channels in state
+        setChannels(channels.map(c => 
+          c.id === channelId 
+            ? { ...c, name: data.channel.name }
+            : c
+        ))
+        setRenamingChannelId(null)
+        setRenameChannelName('')
+      } else {
+        const error = await res.json()
+        alert(error.error || 'Failed to rename channel')
+      }
+    } catch (error) {
+      console.error('Error renaming channel:', error)
+      alert('Failed to rename channel')
+    }
+  }
 
   const activeChannel = channels.find((c) => c.id === activeChannelId)
   const activeWorkspace = workspaces.find((w) => w.id === activeWorkspaceId)
   const channelMessages = activeChannelId ? messages[activeChannelId] || [] : []
   const channelTyping = activeChannelId ? typingUsers[activeChannelId] || [] : []
+  const canCreateChannels = activeWorkspace?.role === 'OWNER' || activeWorkspace?.role === 'ADMIN'
 
   return (
     <div className="flex h-screen bg-gray-100">
       {/* Sidebar */}
-      <div className="w-64 bg-indigo-900 text-white flex flex-col">
+      <div 
+        className="w-64 text-white flex flex-col"
+        style={{ backgroundColor: activeWorkspace?.sidebarColor || '#4F46E5' }}
+      >
         {/* Workspace Header */}
         <div className="p-4 border-b border-indigo-800">
-          <h1 className="font-bold text-lg truncate">
-            {activeWorkspace?.name || 'Select Workspace'}
-          </h1>
-          <div className="flex items-center gap-2 mt-1">
+          <div className="flex items-center justify-between mb-2">
+            <h1 className="font-bold text-lg truncate flex-1">
+              {activeWorkspace?.name || 'Select Workspace'}
+            </h1>
+            {canCreateChannels && (
+              <button
+                onClick={() => setShowWorkspaceSettings(true)}
+                className="text-indigo-300 hover:text-white text-xl"
+                title="Workspace Settings"
+              >
+                ⚙️
+              </button>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
             <div className={`w-2 h-2 rounded-full ${isConnected ? 'bg-green-400' : 'bg-gray-400'}`} />
             <span className="text-xs text-indigo-300">
               {isConnected ? 'Connected' : 'Connecting...'}
@@ -295,28 +516,79 @@ export default function WorkspaceLayout() {
             </div>
             <div className="space-y-1">
               {channels.map((channel) => (
-                <div key={channel.id} className="flex items-center gap-1">
-                  <button
-                    onClick={() => setActiveChannel(channel.id)}
-                    className={`flex-1 text-left px-3 py-2 rounded text-sm transition-colors ${
-                      channel.id === activeChannelId
-                        ? 'bg-indigo-700 text-white'
-                        : 'text-indigo-100 hover:bg-indigo-800'
-                    }`}
-                  >
-                    {channel.isPrivate ? '🔒' : '#'} {channel.name}
-                  </button>
-                  {channel.isPrivate && canCreateChannels && (
-                    <button
-                      onClick={() => {
-                        setSelectedChannelForMembers(channel.id)
-                        setShowMembersModal(true)
-                      }}
-                      className="text-indigo-300 hover:text-white text-xs px-2"
-                      title="Manage members"
-                    >
-                      👥
-                    </button>
+                <div key={channel.id} className="flex items-center gap-1 group">
+                  {renamingChannelId === channel.id ? (
+                    <div className="flex-1 flex items-center gap-1 px-2 py-1">
+                      <input
+                        type="text"
+                        value={renameChannelName}
+                        onChange={(e) => setRenameChannelName(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            handleRenameChannel(channel.id)
+                          } else if (e.key === 'Escape') {
+                            setRenamingChannelId(null)
+                            setRenameChannelName('')
+                          }
+                        }}
+                        className="flex-1 px-2 py-1 text-sm text-gray-900 border border-indigo-300 rounded focus:ring-2 focus:ring-indigo-500"
+                        autoFocus
+                      />
+                      <button
+                        onClick={() => handleRenameChannel(channel.id)}
+                        className="text-green-500 hover:text-green-600 text-xs px-1"
+                        title="Save"
+                      >
+                        ✓
+                      </button>
+                      <button
+                        onClick={() => {
+                          setRenamingChannelId(null)
+                          setRenameChannelName('')
+                        }}
+                        className="text-red-500 hover:text-red-600 text-xs px-1"
+                        title="Cancel"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <button
+                        onClick={() => setActiveChannel(channel.id)}
+                        className={`flex-1 text-left px-3 py-2 rounded text-sm transition-colors ${
+                          channel.id === activeChannelId
+                            ? 'bg-indigo-700 text-white'
+                            : 'text-indigo-100 hover:bg-indigo-800'
+                        }`}
+                      >
+                        {channel.isPrivate ? '🔒' : '#'} {channel.name}
+                      </button>
+                      {canCreateChannels && (
+                        <button
+                          onClick={() => {
+                            setRenamingChannelId(channel.id)
+                            setRenameChannelName(channel.name)
+                          }}
+                          className="opacity-0 group-hover:opacity-100 text-indigo-300 hover:text-white text-xs px-2"
+                          title="Rename channel"
+                        >
+                          ✏️
+                        </button>
+                      )}
+                      {channel.isPrivate && canCreateChannels && (
+                        <button
+                          onClick={() => {
+                            setSelectedChannelForMembers(channel.id)
+                            setShowMembersModal(true)
+                          }}
+                          className="text-indigo-300 hover:text-white text-xs px-2"
+                          title="Manage members"
+                        >
+                          👥
+                        </button>
+                      )}
+                    </>
                   )}
                 </div>
               ))}
@@ -371,7 +643,7 @@ export default function WorkspaceLayout() {
         {/* Messages */}
         <div className="flex-1 overflow-y-auto px-6 py-4 space-y-4">
           {channelMessages.map((message) => (
-            <div key={message.id} className="flex gap-3">
+            <div key={message.id} className="flex gap-3 group hover:bg-gray-50 -mx-2 px-2 py-1 rounded">
               <div className="w-10 h-10 rounded-full bg-blue-500 flex-shrink-0 flex items-center justify-center text-white font-medium">
                 {message.userName.charAt(0).toUpperCase()}
               </div>
@@ -389,6 +661,15 @@ export default function WorkspaceLayout() {
                   <ReactMarkdown>{message.content}</ReactMarkdown>
                 </div>
               </div>
+              {message.userId === currentUser?.id && (
+                <button
+                  onClick={() => handleDeleteMessage(message.id)}
+                  className="opacity-0 group-hover:opacity-100 transition-opacity text-red-500 hover:text-red-700 hover:bg-red-50 rounded px-2 py-1 text-sm"
+                  title="Delete message"
+                >
+                  🗑️
+                </button>
+              )}
             </div>
           ))}
           
@@ -486,6 +767,383 @@ export default function WorkspaceLayout() {
                 className="px-4 py-2 border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50"
               >
                 Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Create Channel Modal */}
+      {showCreateChannelModal && (
+        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50" onClick={() => setShowCreateChannelModal(false)}>
+          <div className="bg-white rounded-lg p-6 w-full max-w-md" onClick={(e) => e.stopPropagation()}>
+            <h2 className="text-xl font-bold text-gray-900 mb-4">Create Channel</h2>
+            
+            <form onSubmit={handleCreateChannel} className="space-y-4">
+              <div>
+                <label className="block text-sm font-medium text-gray-700 mb-1">
+                  Channel Name
+                </label>
+                <input
+                  type="text"
+                  value={newChannelName}
+                  onChange={(e) => setNewChannelName(e.target.value)}
+                  className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+                  placeholder="e.g. marketing"
+                  autoFocus
+                  required
+                />
+                <p className="text-xs text-gray-500 mt-1">
+                  Use lowercase letters, numbers, and hyphens
+                </p>
+              </div>
+
+              <div>
+                <label className="block text-sm font-medium text-gray-700 mb-1">
+                  Description (Optional)
+                </label>
+                <textarea
+                  value={newChannelDescription}
+                  onChange={(e) => setNewChannelDescription(e.target.value)}
+                  className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+                  placeholder="What's this channel about?"
+                  rows={3}
+                />
+              </div>
+
+              <div className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  id="isPrivate"
+                  checked={newChannelIsPrivate}
+                  onChange={(e) => setNewChannelIsPrivate(e.target.checked)}
+                  className="rounded border-gray-300 text-blue-600 focus:ring-blue-500"
+                />
+                <label htmlFor="isPrivate" className="text-sm text-gray-700">
+                  Make this channel private
+                </label>
+              </div>
+              {newChannelIsPrivate && (
+                <p className="text-xs text-gray-500">
+                  Only selected members will have access to this channel
+                </p>
+              )}
+
+              <div className="flex gap-3 mt-6">
+                <button
+                  type="submit"
+                  disabled={creatingChannel || !newChannelName.trim()}
+                  className="flex-1 bg-blue-600 text-white px-4 py-2 rounded-lg hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  {creatingChannel ? 'Creating...' : 'Create Channel'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowCreateChannelModal(false)}
+                  className="px-4 py-2 border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50"
+                >
+                  Cancel
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Members Management Modal */}
+      {showMembersModal && selectedChannelForMembers && (
+        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50" onClick={() => setShowMembersModal(false)}>
+          <div className="bg-white rounded-lg p-6 w-full max-w-md max-h-[80vh] flex flex-col" onClick={(e) => e.stopPropagation()}>
+            <h2 className="text-xl font-bold text-gray-900 mb-4">
+              Manage Channel Members
+            </h2>
+            
+            {loadingMembers ? (
+              <div className="flex-1 flex items-center justify-center">
+                <div className="text-gray-500">Loading...</div>
+              </div>
+            ) : (
+              <div className="flex-1 overflow-y-auto space-y-6">
+                {/* Current Members */}
+                <div>
+                  <h3 className="text-sm font-semibold text-gray-700 mb-2">
+                    Current Members ({channelMembers.length})
+                  </h3>
+                  <div className="space-y-2">
+                    {channelMembers.map((member) => (
+                      <div key={member.id} className="flex items-center justify-between p-2 bg-gray-50 rounded">
+                        <div className="flex items-center gap-2">
+                          <div className="w-8 h-8 rounded-full bg-blue-500 flex items-center justify-center text-white text-sm font-medium">
+                            {member.name.charAt(0).toUpperCase()}
+                          </div>
+                          <div>
+                            <div className="text-sm font-medium text-gray-900">{member.name}</div>
+                            <div className="text-xs text-gray-500">{member.email}</div>
+                          </div>
+                        </div>
+                        {member.id !== currentUser?.id && (
+                          <button
+                            onClick={() => handleRemoveMember(member.id)}
+                            className="text-red-600 hover:text-red-700 text-sm"
+                          >
+                            Remove
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Add Members */}
+                <div>
+                  <h3 className="text-sm font-semibold text-gray-700 mb-2">
+                    Add Members
+                  </h3>
+                  <div className="space-y-2">
+                    {workspaceMembers
+                      .filter(wm => !channelMembers.some(cm => cm.id === wm.id))
+                      .map((member) => (
+                        <div key={member.id} className="flex items-center justify-between p-2 bg-gray-50 rounded">
+                          <div className="flex items-center gap-2">
+                            <div className="w-8 h-8 rounded-full bg-gray-400 flex items-center justify-center text-white text-sm font-medium">
+                              {member.name.charAt(0).toUpperCase()}
+                            </div>
+                            <div>
+                              <div className="text-sm font-medium text-gray-900">{member.name}</div>
+                              <div className="text-xs text-gray-500">{member.email}</div>
+                            </div>
+                          </div>
+                          <button
+                            onClick={() => handleAddMember(member.id)}
+                            className="text-blue-600 hover:text-blue-700 text-sm"
+                          >
+                            Add
+                          </button>
+                        </div>
+                      ))}
+                    {workspaceMembers.filter(wm => !channelMembers.some(cm => cm.id === wm.id)).length === 0 && (
+                      <p className="text-sm text-gray-500 italic">All workspace members are already in this channel</p>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <div className="mt-4">
+              <button
+                onClick={() => setShowMembersModal(false)}
+                className="w-full px-4 py-2 border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Workspace Settings Modal */}
+      {showWorkspaceSettings && (
+        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50" onClick={() => setShowWorkspaceSettings(false)}>
+          <div className="bg-white rounded-lg w-full max-w-3xl max-h-[85vh] flex flex-col" onClick={(e) => e.stopPropagation()}>
+            <div className="p-6 border-b border-gray-200">
+              <h2 className="text-2xl font-bold text-gray-900">Workspace Settings</h2>
+            </div>
+
+            {/* Tabs */}
+            <div className="flex border-b border-gray-200">
+              <button
+                onClick={() => setActiveSettingsTab('members')}
+                className={`px-6 py-3 font-medium ${
+                  activeSettingsTab === 'members'
+                    ? 'text-blue-600 border-b-2 border-blue-600'
+                    : 'text-gray-600 hover:text-gray-900'
+                }`}
+              >
+                Members ({workspaceMembers.length})
+              </button>
+              <button
+                onClick={() => setActiveSettingsTab('settings')}
+                className={`px-6 py-3 font-medium ${
+                  activeSettingsTab === 'settings'
+                    ? 'text-blue-600 border-b-2 border-blue-600'
+                    : 'text-gray-600 hover:text-gray-900'
+                }`}
+              >
+                Settings
+              </button>
+            </div>
+
+            {/* Tab Content */}
+            <div className="flex-1 overflow-y-auto p-6">
+              {activeSettingsTab === 'members' && (
+                <div className="space-y-4">
+                  <h3 className="text-lg font-semibold text-gray-900 mb-4">
+                    Workspace Members
+                  </h3>
+                  <div className="space-y-3">
+                    {workspaceMembers.map((member) => (
+                      <div key={member.id} className="flex items-center justify-between p-4 bg-gray-50 rounded-lg">
+                        <div className="flex items-center gap-3">
+                          <div className="w-12 h-12 rounded-full bg-blue-500 flex items-center justify-center text-white text-lg font-medium">
+                            {member.avatarUrl ? (
+                              <img src={member.avatarUrl} alt={member.name} className="w-full h-full rounded-full object-cover" />
+                            ) : (
+                              member.name.charAt(0).toUpperCase()
+                            )}
+                          </div>
+                          <div>
+                            <div className="font-medium text-gray-900">{member.name}</div>
+                            <div className="text-sm text-gray-600">{member.email}</div>
+                            <div className="flex items-center gap-2 mt-1">
+                              <span className={`text-xs px-2 py-0.5 rounded ${
+                                member.status === 'ONLINE' 
+                                  ? 'bg-green-100 text-green-700' 
+                                  : 'bg-gray-200 text-gray-600'
+                              }`}>
+                                {member.status}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-3">
+                          {member.id === currentUser?.id ? (
+                            <span className={`px-3 py-1 rounded-full text-sm font-medium ${
+                              member.role === 'OWNER' 
+                                ? 'bg-purple-100 text-purple-700'
+                                : member.role === 'ADMIN'
+                                ? 'bg-blue-100 text-blue-700'
+                                : 'bg-gray-100 text-gray-700'
+                            }`}>
+                              {member.role} (You)
+                            </span>
+                          ) : (
+                            <select
+                              value={member.role}
+                              onChange={(e) => handleUpdateMemberRole(member.id, e.target.value)}
+                              className={`px-3 py-1 rounded-full text-sm font-medium border-2 cursor-pointer ${
+                                member.role === 'OWNER' 
+                                  ? 'bg-purple-100 text-purple-700 border-purple-300'
+                                  : member.role === 'ADMIN'
+                                  ? 'bg-blue-100 text-blue-700 border-blue-300'
+                                  : 'bg-gray-100 text-gray-700 border-gray-300'
+                              }`}
+                            >
+                              <option value="MEMBER">MEMBER</option>
+                              <option value="ADMIN">ADMIN</option>
+                              {activeWorkspace?.role === 'OWNER' && (
+                                <option value="OWNER">OWNER</option>
+                              )}
+                            </select>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {activeSettingsTab === 'settings' && (
+                <div className="space-y-6">
+                  <h3 className="text-lg font-semibold text-gray-900">
+                    Workspace Settings
+                  </h3>
+                  <form onSubmit={handleUpdateWorkspace} className="space-y-4">
+                    <div>
+                      <label className="block text-sm font-medium text-gray-700 mb-2">
+                        Workspace Name
+                      </label>
+                      <input
+                        type="text"
+                        value={workspaceSettings.name}
+                        onChange={(e) => setWorkspaceSettings({ ...workspaceSettings, name: e.target.value })}
+                        className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+                        placeholder="My Workspace"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-sm font-medium text-gray-700 mb-2">
+                        Workspace Icon URL (Optional)
+                      </label>
+                      <input
+                        type="url"
+                        value={workspaceSettings.iconUrl}
+                        onChange={(e) => setWorkspaceSettings({ ...workspaceSettings, iconUrl: e.target.value })}
+                        className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+                        placeholder="https://example.com/icon.png"
+                      />
+                      {workspaceSettings.iconUrl && (
+                        <div className="mt-2">
+                          <img 
+                            src={workspaceSettings.iconUrl} 
+                            alt="Workspace icon preview" 
+                            className="w-16 h-16 rounded object-cover"
+                            onError={(e) => {
+                              e.currentTarget.style.display = 'none'
+                            }}
+                          />
+                        </div>
+                      )}
+                    </div>
+
+                    <div>
+                      <label className="block text-sm font-medium text-gray-700 mb-2">
+                        Sidebar Color
+                      </label>
+                      <div className="flex items-center gap-4">
+                        <input
+                          type="color"
+                          value={workspaceSettings.sidebarColor}
+                          onChange={(e) => setWorkspaceSettings({ ...workspaceSettings, sidebarColor: e.target.value })}
+                          className="h-12 w-20 border border-gray-300 rounded cursor-pointer"
+                        />
+                        <input
+                          type="text"
+                          value={workspaceSettings.sidebarColor}
+                          onChange={(e) => {
+                            const value = e.target.value
+                            if (/^#[0-9A-Fa-f]{0,6}$/.test(value)) {
+                              setWorkspaceSettings({ ...workspaceSettings, sidebarColor: value })
+                            }
+                          }}
+                          className="flex-1 px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent font-mono"
+                          placeholder="#4F46E5"
+                          maxLength={7}
+                        />
+                      </div>
+                      <div className="mt-2 flex items-center gap-2 flex-wrap">
+                        <span className="text-xs text-gray-600">Quick colors:</span>
+                        {['#4F46E5', '#7C3AED', '#2563EB', '#DC2626', '#059669', '#D97706', '#475569'].map(color => (
+                          <button
+                            key={color}
+                            onClick={() => setWorkspaceSettings({ ...workspaceSettings, sidebarColor: color })}
+                            className="w-8 h-8 rounded border-2 border-gray-300 hover:border-gray-500"
+                            style={{ backgroundColor: color }}
+                            title={color}
+                          />
+                        ))}
+                      </div>
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={savingWorkspace || !workspaceSettings.name.trim()}
+                      className="w-full bg-blue-600 text-white px-4 py-2 rounded-lg hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      {savingWorkspace ? 'Saving...' : 'Save Changes'}
+                    </button>
+                  </form>
+                </div>
+              )}
+            </div>
+
+            {/* Footer */}
+            <div className="p-6 border-t border-gray-200">
+              <button
+                onClick={() => setShowWorkspaceSettings(false)}
+                className="w-full px-4 py-2 border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50"
+              >
+                Close
               </button>
             </div>
           </div>

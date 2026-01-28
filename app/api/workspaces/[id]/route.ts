@@ -79,6 +79,7 @@ export async function GET(
 const updateWorkspaceSchema = z.object({
   name: z.string().min(2).optional(),
   iconUrl: z.string().url().optional(),
+  sidebarColor: z.string().regex(/^#[0-9A-Fa-f]{6}$/, 'Invalid hex color').optional(),
 })
 
 // PATCH /api/workspaces/[id] - Update workspace
