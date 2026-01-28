@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Socket Test</title>
+    <script src="https://cdn.socket.io/4.5.4/socket.io.min.js"></script>
+</head>
+<body>
+    <h1>Socket.IO Connection Test</h1>
+    <div id="status">Connecting...</div>
+    <div id="log"></div>
+
+    <script>
+        const log = document.getElementById('log');
+        const status = document.getElementById('status');
+
+        function addLog(message) {
+            const p = document.createElement('p');
+            p.textContent = new Date().toLocaleTimeString() + ': ' + message;
+            log.appendChild(p);
+        }
+
+        // Get token from cookie
+        fetch('/api/auth/token')
+            .then(res => res.json())
+            .then(data => {
+                addLog('Got token: ' + data.token.substring(0, 20) + '...');
+                
+                // Connect to socket with token
+                const socket = io(window.location.origin, {
+                    auth: {
+                        token: data.token
+                    }
+                });
+
+                socket.on('connect', () => {
+                    status.textContent = 'Connected!';
+                    status.style.color = 'green';
+                    addLog('Socket connected: ' + socket.id);
+                });
+
+                socket.on('disconnect', (reason) => {
+                    status.textContent = 'Disconnected';
+                    status.style.color = 'red';
+                    addLog('Socket disconnected: ' + reason);
+                });
+
+                socket.on('connect_error', (error) => {
+                    status.textContent = 'Connection Error';
+                    status.style.color = 'red';
+                    addLog('Socket connection error: ' + error.message);
+                });
+            })
+            .catch(error => {
+                addLog('Error getting token: ' + error.message);
+            });
+    </script>
+</body>
+</html>
