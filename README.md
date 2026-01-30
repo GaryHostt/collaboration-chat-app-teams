@@ -2,6 +2,14 @@
 
 A modern, self-contained team communication platform built with Next.js, Socket.io, Prisma, and SQLite. Deploy everything with a single Docker Compose command.
 
+## Screenshots
+
+### Main Chat Interface
+![Chat Interface](./public/screenshot-1.png)
+
+### Channel Management
+![Channel Management](./public/screenshot-2.png)
+
 ## Features
 
 - 🏢 **Multi-tenant Workspaces**: Create and manage multiple workspaces
